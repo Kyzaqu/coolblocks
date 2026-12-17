@@ -28,6 +28,9 @@ landsat:
 features:
   indices: [ndvi, ndbi, ndwi]
   static_layers: [nlcd_impervious, nlcd_tree_canopy]
+  # Allowlist: ONLY these columns are model inputs. Identifiers, dates, pixel counts and any
+  # form of the target are rejected by coolblocks.models.train.model_features.
+  predictors: [ndvi, ndbi, ndwi]
   exclude_from_model: [lwir11, st_b10]   # raw thermal bands would leak the target
 
 modeling:

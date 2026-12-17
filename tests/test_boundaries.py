@@ -1,6 +1,9 @@
 import pytest
 
-gpd = pytest.importorskip("geopandas")
+pytest.importorskip("geopandas")
+pytest.importorskip("shapely")
+
+import geopandas as gpd
 from shapely.geometry import box
 
 from coolblocks.data.boundaries import select_block_groups, tiger_url

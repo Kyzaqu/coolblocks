@@ -1,6 +1,7 @@
 """Explore precomputed, spatially held-out LST estimates without retraining."""
 
 import json
+import sys
 from pathlib import Path
 
 import folium
@@ -11,6 +12,12 @@ from shapely.geometry import Point
 from streamlit_folium import st_folium
 
 ROOT = Path(__file__).resolve().parents[1]
+try:
+    from coolblocks.prioritization.score import priority_score
+except ModuleNotFoundError:  # package not pip-installed: use the repo's src/ folder instead
+    sys.path.insert(0, str(ROOT / "src"))
+    from coolblocks.prioritization.score import priority_score
+
 PROCESSED = ROOT / "data" / "processed"
 RESULTS = ROOT / "results"
 VIEWS = {
@@ -271,6 +278,71 @@ if tract_a and tract_b:
     st.caption("Error = predicted − observed. Differences describe these tracts on this date only.")
 else:
     st.caption("Select both tracts to see their temperatures side by side.")
+
+st.divider()
+st.subheader("Prioritize tracts for cooling")
+st.write(
+    "Rank tracts by combining how hot they are with how little vegetation they have. "
+    "Move the sliders to change what matters most; the ranking updates and can be downloaded."
+)
+weight_heat_col, weight_veg_col = st.columns(2)
+with weight_heat_col:
+    weight_heat = st.slider("Weight: surface heat", 0.0, 1.0, 0.7, 0.05, key="weight_heat")
+with weight_veg_col:
+    weight_veg = st.slider("Weight: low vegetation", 0.0, 1.0, 0.3, 0.05, key="weight_veg")
+
+if weight_heat + weight_veg == 0:
+    st.info("Set at least one weight above zero to rank tracts.")
+else:
+    per_tract = (
+        predictions.groupby("unit_id")
+        .agg(
+            mean_observed_lst_celsius=("observed_lst_celsius", "mean"),
+            mean_ndvi=("ndvi", "mean"),
+            dates_observed=("date", "nunique"),
+        )
+        .reset_index()
+    )
+    per_tract["low_vegetation"] = -per_tract["mean_ndvi"]  # lower NDVI = higher priority
+    per_tract["name"] = per_tract["unit_id"].map(units.set_index("unit_id")["name"])
+    ranked = priority_score(
+        per_tract,
+        {"mean_observed_lst_celsius": weight_heat, "low_vegetation": weight_veg},
+    )
+    shown = ranked[
+        ["priority_rank", "name", "mean_observed_lst_celsius", "mean_ndvi", "dates_observed"]
+    ].rename(
+        columns={
+            "priority_rank": "Rank",
+            "name": "Tract",
+            "mean_observed_lst_celsius": "Mean observed surface temp (°C)",
+            "mean_ndvi": "Mean NDVI",
+            "dates_observed": "Dates observed",
+        }
+    )
+    st.dataframe(
+        shown.head(10).round({"Mean observed surface temp (°C)": 1, "Mean NDVI": 3}),
+        hide_index=True,
+        use_container_width=True,
+    )
+    export = ranked[
+        ["priority_rank", "unit_id", "name", "mean_observed_lst_celsius", "mean_ndvi",
+         "dates_observed", "priority_score"]
+    ].copy()
+    export["weight_surface_heat"] = weight_heat
+    export["weight_low_vegetation"] = weight_veg
+    st.download_button(
+        "Download ranked list (CSV)",
+        export.to_csv(index=False),
+        file_name="coolblocks_priority_ranking.csv",
+        mime="text/csv",
+    )
+    st.caption(
+        "Heat is each tract's satellite-observed surface temperature averaged over the dates "
+        "with usable data. Low vegetation uses NDVI, a vegetation signal, not measured tree "
+        "canopy. Social vulnerability data is not included yet. The weights are a choice you "
+        "make, not a finding, and the CSV records them."
+    )
 
 with st.expander("About the model, data quality, and limitations"):
     st.write(

@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import numpy as np
@@ -9,7 +9,7 @@ from coolblocks.data.landsat import filter_items, process_bands, zonal_means
 
 def _item(month, platform="landsat-8", cat="T1"):
     return SimpleNamespace(
-        datetime=datetime(2023, month, 15),
+        datetime=datetime(2023, month, 15, tzinfo=timezone.utc),
         properties={"platform": platform, "landsat:collection_category": cat},
     )
 
@@ -69,7 +69,8 @@ def test_water_pixels_are_masked():
     qa = np.zeros((1, 2))
     st_dn = np.full((1, 2), (300.0 - 149.0) / 0.00341802)
     # pixel 0 land (nir > green), pixel 1 water (green > nir)
-    g = np.array([[0.05, 0.10]]); n = np.array([[0.30, 0.02]])
+    g = np.array([[0.05, 0.10]])
+    n = np.array([[0.30, 0.02]])
     bands = {
         "green": _dn_for_reflectance(g), "red": _dn_for_reflectance(np.full((1, 2), 0.08)),
         "nir08": _dn_for_reflectance(n), "swir16": _dn_for_reflectance(np.full((1, 2), 0.1)),

@@ -3,7 +3,7 @@ import pandas as pd
 import pytest
 
 from coolblocks.features.build import add_scene_anomaly, build_features
-from coolblocks.models.train import feature_columns
+from coolblocks.models.train import model_features
 
 
 def _lst(n_units=6, n_scenes=3):
@@ -57,19 +57,28 @@ def test_build_rejects_duplicates_and_missing_columns(tmp_path):
         build_features(lst.drop(columns=["ndvi"]), tmp_path)
 
 
-def _cfg(target, use_scene_mean=False):
-    return {"features": {"exclude_from_model": ["lwir11"]},
-            "modeling": {"target": target, "use_scene_mean_feature": use_scene_mean}}
+def _cfg(target, predictors=("ndvi", "ndbi", "ndwi"), use_scene_mean=False):
+    return {
+        "features": {"predictors": list(predictors), "exclude_from_model": ["lwir11", "st_b10"]},
+        "modeling": {"target": target, "group_column": "unit_id",
+                     "use_scene_mean_feature": use_scene_mean},
+    }
 
 
-def test_anomaly_target_never_sees_raw_lst_or_scene_mean(tmp_path):
+def test_anomaly_target_uses_only_the_allowlisted_predictors(tmp_path):
     df = build_features(_lst(), tmp_path)
-    feats = feature_columns(df, _cfg("lst_anomaly"))
-    assert feats == ["ndvi", "ndbi", "ndwi"]
+    assert model_features(df, _cfg("lst_anomaly")) == ["ndvi", "ndbi", "ndwi"]
 
 
-def test_raw_target_excludes_anomaly_and_optionally_allows_scene_mean(tmp_path):
+@pytest.mark.parametrize("leaky", ["lst_celsius", "lst_anomaly", "scene_mean_lst", "unit_id",
+                                   "date", "n_clear_pixels", "lwir11"])
+def test_leaky_or_identifier_predictors_are_rejected(tmp_path, leaky):
     df = build_features(_lst(), tmp_path)
-    assert "lst_anomaly" not in feature_columns(df, _cfg("lst_celsius"))
-    assert "scene_mean_lst" not in feature_columns(df, _cfg("lst_celsius"))
-    assert "scene_mean_lst" in feature_columns(df, _cfg("lst_celsius", use_scene_mean=True))
+    with pytest.raises(ValueError, match="leaky"):
+        model_features(df, _cfg("lst_anomaly", predictors=("ndvi", leaky)))
+
+
+def test_scene_mean_only_allowed_when_explicitly_enabled(tmp_path):
+    df = build_features(_lst(), tmp_path)
+    cfg = _cfg("lst_celsius", predictors=("ndvi", "scene_mean_lst"), use_scene_mean=True)
+    assert model_features(df, cfg) == ["ndvi", "scene_mean_lst"]
