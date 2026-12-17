@@ -56,6 +56,9 @@ intermediate features, and the serialized model remain local and are recreated b
    and choose a second tract under **Tract B**.
 5. Expand **About the model, data quality, and limitations** for evaluation, coverage,
    spectral indices, limitations, and the selected date's CSV download.
+6. Scroll to **Prioritize tracts for cooling**, adjust the heat and vegetation weights, and watch
+   the top-10 list reorder. Use **Download ranked list (CSV)** to export it. The ranking is a
+   screening aid built on heat and NDVI only, not an investment recommendation.
 
 Error in the app/download is **predicted minus observed**. Evaluation CSVs instead label their
 signed residual as **observed minus predicted**; MAE and RMSE are unaffected by that sign convention.
@@ -112,7 +115,7 @@ not substitute for a visual check of external tile/CDN availability.
 Verified on Linux / Python 3.12.3 using a clean tracked-file checkout and a new virtual environment:
 
 - `make setup` and `pip check` succeed; no additional packages or services are required.
-- `make test lint`: **27 tests pass, none skipped**, and lint passes, using only included outputs.
+- `make test lint`: **47 tests pass, none skipped**, and lint passes, using only included outputs.
 - The Streamlit server returns HTTP 200 for its health endpoint and application page. AppTest
   exercises all three dates/views, simulated tract clicks, inspection, and two-tract comparison.
 - Fresh `make data features train eval` reproduces 338 rows, 114 geometries, spatial folds,
@@ -166,8 +169,10 @@ The included outputs enter directly at the map stage; reproduction starts at pub
    estimates, not forecasts.
 
 This keeps the original masking, spectral indices, model constructors, metrics, and spatial splitting.
-NLCD, demographic/SVI ingestion, prioritization, LightGBM, and intervention scenarios are outside
-this minimal workflow. The existing prioritization module is retained but unused by the app.
+NLCD, demographic/SVI ingestion, LightGBM, and intervention scenarios are outside this minimal
+workflow. The app includes a simple cooling-priority ranking that combines observed surface
+temperature with low vegetation (negative mean NDVI) using adjustable weights (default 0.7 heat,
+0.3 vegetation). It does not include canopy, impervious surface, or vulnerability data.
 
 ## Verified results
 
