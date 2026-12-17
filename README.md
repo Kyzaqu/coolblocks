@@ -226,4 +226,4 @@ See the [data sheet](docs/data_sheet.md), [model card](docs/model_card.md),
 
 ## Team
 
-Kevin Luu, Fristine Sok, Eric Lee, Yasasvi Kotagiri
+Kevin Luu, Fristine Sok, Yasasvi Kotagiri
