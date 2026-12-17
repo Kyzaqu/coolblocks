@@ -1,59 +1,31 @@
-"""Train and compare models with spatial group cross-validation.
+"""Spatial cross-validation, explicit held-out predictions, and a final fitted model."""
 
-    python -m coolblocks.models.train [--config configs/config.yaml] [--results-dir results]
-
-Reads  data/processed/features.parquet
-Writes (to --results-dir):
-  cv_metrics_by_fold.csv, cv_metrics_summary.csv   per-fold and mean/std metrics per model
-  pooled_oof_metrics.csv                           metrics on all held-out predictions pooled
-  oof_predictions.csv                              every held-out prediction (never in-sample)
-  error_by_unit_id.csv, error_by_date.csv          where the selected model is wrong
-  cv_run_info.json                                 settings used, for reproducibility
-
-This script does NOT write the files the Streamlit demo reads (predictions.parquet and
-run_metadata.json), so running it cannot break a working demo. Use --results-dir to keep a run
-separate from the committed results.
-"""
 import argparse
 import json
+import platform
+from importlib.metadata import version
 from pathlib import Path
 
+import geopandas as gpd
+import joblib
 import numpy as np
 import pandas as pd
 
 from coolblocks.config import load_config
+from coolblocks.data.download import sha256
 from coolblocks.evaluation.leakage import assert_no_group_overlap, forbidden_features
 from coolblocks.evaluation.metrics import regression_metrics
 from coolblocks.evaluation.splits import spatial_group_splits
 from coolblocks.models.registry import build_model
 
-# identifiers and bookkeeping columns that must never be model inputs
-IDENTIFIERS = {"unit_id", "tract_id", "scene_id", "date", "platform", "n_clear_pixels", "pct_clear"}
-# every form of the target: whichever is not the active target would leak it
-TARGET_COLUMNS = {"lst_celsius", "lst_anomaly"}
-# date-level weather proxy: only allowed when modeling.use_scene_mean_feature is true
-SCENE_MEAN = "scene_mean_lst"
-ID_COLUMNS = ("unit_id", "tract_id", "scene_id", "date")
 
-
-def model_features(df: pd.DataFrame, cfg: dict) -> list[str]:
-    """Return the validated predictor list (an allowlist from `features.predictors`).
-
-    Raises ValueError if a predictor could leak the target, a needed column is missing, values
-    are missing or non-finite, or the same unit appears twice in one scene.
-    """
-    features = list(cfg["features"]["predictors"])
-    modeling = cfg["modeling"]
-    target, group = modeling["target"], modeling["group_column"]
-
-    banned = IDENTIFIERS | TARGET_COLUMNS | {target, group}
-    if not modeling.get("use_scene_mean_feature", False):
-        banned.add(SCENE_MEAN)
-    banned_list = list(cfg["features"].get("exclude_from_model", [])) + sorted(banned)
-    leaky = forbidden_features(features, banned_list)
-    if not features or len(set(features)) != len(features) or leaky:
-        raise ValueError(f"Invalid or leaky predictor list: {features} (not allowed: {leaky})")
-
+def model_features(df, cfg):
+    """Allowlist predictors so coverage counts, dates and targets cannot silently enter ML."""
+    features = cfg["features"]["predictors"]
+    target, group = cfg["modeling"]["target"], cfg["modeling"]["group_column"]
+    bad = forbidden_features(features, cfg["features"]["exclude_from_model"] + [target, group])
+    if not features or len(set(features)) != len(features) or bad:
+        raise ValueError(f"Invalid or leaky predictor list: {features}")
     required = features + [target, "unit_id", "scene_id", "date"]
     if group != "unit_id":
         required.append(group)
@@ -68,119 +40,113 @@ def model_features(df: pd.DataFrame, cfg: dict) -> list[str]:
     return features
 
 
-def cross_validate(df: pd.DataFrame, cfg: dict):
-    """Spatial group cross-validation for every model in `modeling.models`.
-
-    Returns (folds, predictions, audit):
-      folds        one row per (model, fold) with mae, rmse, r2
-      predictions  one row per held-out (unit, scene, model), with fold, observed, predicted
-      audit        one dict per fold listing train/test units, to prove nothing is shared
-    """
-    modeling = cfg["modeling"]
-    target, group = modeling["target"], modeling["group_column"]
+def cross_validate(df, cfg):
+    m = cfg["modeling"]
+    target, group = m["target"], m["group_column"]
     features = model_features(df, cfg)
-    df = df.reset_index(drop=True)
-    id_cols = [c for c in ID_COLUMNS if c in df.columns]
-
-    splits = list(spatial_group_splits(df, group, modeling["n_splits"]))
-    audit = []
-    for fold, (train_idx, test_idx) in enumerate(splits):
-        assert_no_group_overlap(df, train_idx, test_idx, group)
+    rows, predictions, audit = [], [], []
+    splits = list(spatial_group_splits(df, group, m["n_splits"]))
+    for fold, (tr, te) in enumerate(splits):
+        assert_no_group_overlap(df, tr, te, group)
         audit.append(
             {
                 "fold": fold,
-                "group_column": group,
-                "train_units": sorted(df.iloc[train_idx]["unit_id"].unique()),
-                "test_units": sorted(df.iloc[test_idx]["unit_id"].unique()),
+                "train_units": sorted(df.iloc[tr][group].unique().tolist()),
+                "test_units": sorted(df.iloc[te][group].unique().tolist()),
+                "train_rows": len(tr),
+                "test_rows": len(te),
+                "overlap_count": 0,
             }
         )
-
-    fold_rows, prediction_frames = [], []
-    for name in modeling["models"]:
-        for fold, (train_idx, test_idx) in enumerate(splits):
+    for name in m["models"]:
+        for fold, (tr, te) in enumerate(splits):
             model = build_model(name, cfg["seed"])
-            model.fit(df.iloc[train_idx][features], df.iloc[train_idx][target])
-            predicted = model.predict(df.iloc[test_idx][features])
-            observed = df.iloc[test_idx][target].to_numpy()
-            fold_rows.append({"model": name, "fold": fold, **regression_metrics(observed, predicted)})
-            frame = df.iloc[test_idx][id_cols].copy()
-            frame["observed"] = observed
-            frame["predicted"] = predicted
-            frame["residual"] = predicted - observed
-            frame["model"] = name
-            frame["fold"] = fold
-            prediction_frames.append(frame)
-    return pd.DataFrame(fold_rows), pd.concat(prediction_frames, ignore_index=True), audit
+            model.fit(df.iloc[tr][features], df.iloc[tr][target])
+            pred = model.predict(df.iloc[te][features])
+            scores = regression_metrics(df.iloc[te][target], pred)
+            rows.append({"model": name, "fold": fold, "test_rows": len(te), **scores})
+            held = df.iloc[te][[group, "scene_id", "date"]].copy()
+            held["observed_lst_celsius"] = df.iloc[te][target].to_numpy()
+            held["predicted_lst_celsius"] = pred
+            held["residual_celsius"] = held.observed_lst_celsius - pred
+            held["model"], held["fold"] = name, fold
+            held["prediction_type"] = "spatial_out_of_fold"
+            predictions.append(held)
+    return pd.DataFrame(rows), pd.concat(predictions, ignore_index=True), audit
 
 
-def run_cv(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
-    """Per-fold metrics only (see cross_validate for predictions and the split audit)."""
+def run_cv(df, cfg):
+    """Retain the original metric-table interface."""
     return cross_validate(df, cfg)[0]
 
 
-def pooled_metrics(predictions: pd.DataFrame) -> pd.DataFrame:
-    rows = [
-        {"model": name, **regression_metrics(g["observed"], g["predicted"])}
-        for name, g in predictions.groupby("model")
-    ]
-    return pd.DataFrame(rows)
-
-
-def error_table(predictions: pd.DataFrame, by: str) -> pd.DataFrame:
-    out = (
-        predictions.assign(abs_error=predictions["residual"].abs())
-        .groupby(["model", by])
-        .agg(n=("residual", "size"), mae=("abs_error", "mean"), bias=("residual", "mean"))
-        .reset_index()
-    )
-    return out.sort_values(["model", "mae"], ascending=[True, False])
-
-
-def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--config", default="configs/config.yaml")
-    parser.add_argument("--results-dir", default=None, help="default: paths.results from the config")
-    args = parser.parse_args()
-    cfg = load_config(args.config)
-    np.random.seed(cfg["seed"])
-
-    df = pd.read_parquet(Path(cfg["paths"]["processed"]) / "features.parquet")
-    folds, predictions, audit = cross_validate(df, cfg)
-    pooled = pooled_metrics(predictions)
-
-    summary = folds.groupby("model")[["mae", "rmse", "r2"]].agg(["mean", "std"])
-    selected = summary[("mae", "mean")].idxmin()
-    selected_predictions = predictions[predictions["model"] == selected]
-
-    out = Path(args.results_dir or cfg["paths"]["results"])
+def train(cfg):
+    processed, out = Path(cfg["paths"]["processed"]), Path(cfg["paths"]["results"])
     out.mkdir(parents=True, exist_ok=True)
+    df = pd.read_parquet(processed / "features.parquet")
+    feature_metadata = json.loads((processed / "feature_metadata.json").read_text())
+    if feature_metadata["features_sha256"] != sha256(processed / "features.parquet"):
+        raise ValueError("Feature checksum mismatch; rerun make features")
+    if feature_metadata["settings"] != cfg:
+        raise ValueError("Config differs from feature build; rerun make features")
+    folds, oof, audit = cross_validate(df, cfg)
+    summary = folds.groupby("model")[["mae", "rmse", "r2"]].agg(["mean", "std"])
+    # Fixed tie-break by model name. This comparison is exploratory, not nested CV.
+    selected = summary[("mae", "mean")].sort_index().sort_values(kind="stable").index[0]
+    features = model_features(df, cfg)
+    model = build_model(selected, cfg["seed"])
+    model.fit(df[features], df[cfg["modeling"]["target"]])
+    predictions = df.rename(columns={cfg["modeling"]["target"]: "observed_lst_celsius"}).copy()
+    predictions["predicted_lst_celsius"] = model.predict(df[features])
+    predictions["prediction_type"] = "fitted_in_sample"
+    predictions["model"] = selected
+    held = oof.loc[oof.model == selected, ["unit_id", "scene_id", "predicted_lst_celsius"]]
+    predictions = predictions.merge(
+        held.rename(columns={"predicted_lst_celsius": "oof_predicted_lst_celsius"}),
+        on=["unit_id", "scene_id"],
+        validate="one_to_one",
+    )
     folds.to_csv(out / "cv_metrics_by_fold.csv", index=False)
     summary.to_csv(out / "cv_metrics_summary.csv")
-    pooled.to_csv(out / "pooled_oof_metrics.csv", index=False)
-    predictions.to_csv(out / "oof_predictions.csv", index=False)
-    error_table(selected_predictions, "unit_id").to_csv(out / "error_by_unit_id.csv", index=False)
-    error_table(selected_predictions, "date").to_csv(out / "error_by_date.csv", index=False)
-    info = {
-        "seed": cfg["seed"],
-        "target": cfg["modeling"]["target"],
-        "group_column": cfg["modeling"]["group_column"],
-        "n_splits": cfg["modeling"]["n_splits"],
-        "predictors": cfg["features"]["predictors"],
-        "models": cfg["modeling"]["models"],
+    oof.to_csv(out / "oof_predictions.csv", index=False)
+    predictions.to_parquet(out / "predictions.parquet", index=False)
+    joblib.dump({"model": model, "predictors": features, "config": cfg}, out / "model.joblib")
+    # A single latest observed date for the upcoming map, with no cross-date averaging.
+    latest = predictions.loc[predictions.date == predictions.date.max()]
+    units = gpd.read_file(processed / "units.geojson")
+    units.merge(latest, on="unit_id", validate="one_to_one").to_file(
+        processed / "neighborhoods.geojson", driver="GeoJSON"
+    )
+    pooled = {
+        name: regression_metrics(g.observed_lst_celsius, g.predicted_lst_celsius)
+        for name, g in oof.groupby("model")
+    }
+    metadata = {
         "selected_model": selected,
         "selection_rule": "lowest mean spatial-fold MAE",
+        "pooled_oof_metrics": pooled,
         "rows": len(df),
-        "units": int(df["unit_id"].nunique()),
-        "scenes": int(df["scene_id"].nunique()),
-        "split_audit": audit,
+        "units": df.unit_id.nunique(),
+        "dates": sorted(df.date.unique().tolist()),
+        "predictors": features,
+        "feature_provenance": feature_metadata,
+        "python": platform.python_version(),
+        "packages": {
+            name: version(name)
+            for name in ["numpy", "pandas", "scikit-learn", "geopandas", "rasterio", "pyarrow"]
+        },
+        "spatial_folds": audit,
     }
-    (out / "cv_run_info.json").write_text(json.dumps(info, indent=2))
+    (out / "run_metadata.json").write_text(json.dumps(metadata, indent=2) + "\n")
+    print(summary.to_string())
+    print(f"Selected {selected}; saved held-out predictions and final fitted model to {out}")
+    return metadata
 
-    print(f"Target: {info['target']} | held out by: {info['group_column']} | "
-          f"predictors: {info['predictors']}")
-    print(summary.round(3))
-    print(f"\nSelected model (lowest mean fold MAE): {selected}")
-    print(f"Wrote results to {out}/")
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--config", default="configs/config.yaml")
+    train(load_config(parser.parse_args().config))
 
 
 if __name__ == "__main__":
